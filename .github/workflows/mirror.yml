@@ -1,0 +1,141 @@
+name: Mirror
+
+# Publish the Orca plugin for a Fission release.
+#
+# The plugin is developed in fission-systems/fission-integrations
+# (integrations/orca); Orca's community catalog reads orca-plugin.json at a
+# repository root and lists vX.Y.Z tags, so this repository mirrors that folder
+# and tags it. fission-integrations is public: this only reads it, and writes
+# here with its own token.
+#
+# Fission's "Release downstream" workflow dispatches this when a release is
+# published; fission-integrations commits the new plugin version in the same
+# run, so this waits (up to 30 minutes) for its main branch to carry it. A
+# daily run catches up.
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && format('release {0}{1} [{2}]', inputs.tag || 'latest', inputs.dry_run && ' (dry-run)' || '', inputs.request_id)
+      || 'scheduled check' }}
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Fission release tag (empty for the latest release)
+        type: string
+        default: ""
+      sha:
+        description: The commit the release's release.json names (checked when set)
+        type: string
+        default: ""
+      dry_run:
+        description: Mirror and validate, push nothing
+        type: boolean
+        default: false
+      request_id:
+        description: Set by Fission's Release downstream workflow to find this run
+        type: string
+        default: ""
+      latest:
+        description: Set by Release downstream (informational; checked again here)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    # First-party: the check tracks Fission main.
+    uses: fission-systems/Fission/.github/workflows/release-identity.yml@ci/release-identity # zizmor: ignore[unpinned-uses]
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ inputs.sha }}
+      follow_latest: true
+
+  mirror:
+    needs: release
+    if: needs.release.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: dst
+          persist-credentials: ${{ !inputs.dry_run }}
+
+      - name: Wait for fission-integrations to carry the release
+        id: src
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          want=${TAG#v}
+          for _ in $(seq 1 60); do
+            rm -rf src
+            git clone -q --depth 1 https://github.com/fission-systems/fission-integrations src
+            got=$(python3 -c 'import json; print(json.load(open("src/integrations/orca/orca-plugin.json"))["version"])')
+            if [ "$got" = "$want" ]; then
+              echo "commit=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "fission-integrations main has Orca plugin ${got}, waiting for ${want}"
+            sleep 30
+          done
+          echo "::error::fission-integrations main did not reach ${want} in 30 minutes; rerun once its Release workflow has committed"
+          exit 1
+
+      - name: Mirror
+        env:
+          COMMIT: ${{ steps.src.outputs.commit }}
+        run: |
+          set -euo pipefail
+          find dst -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+          cp -R src/integrations/orca/. dst/
+          cp src/LICENSE dst/LICENSE
+          python3 - <<'PY'
+          import json, struct
+          m = json.load(open("dst/orca-plugin.json"))
+          assert m["manifestVersion"] == 2 and m["id"] == "fission" and not m["id"].startswith("orca-"), m
+          assert m["contributes"]["mcpServers"] == [{"name": "fission", "command": "fission_cli", "args": ["mcp"]}], m
+          png = open("dst/" + m["icon"], "rb").read()
+          w, h = struct.unpack(">II", png[16:24])
+          assert png[:8] == b"\x89PNG\r\n\x1a\n" and w == h >= 128 and len(png) <= 256 * 1024, (w, h, len(png))
+          print("orca-plugin.json", m["version"], "ok")
+          PY
+          git -C dst status --short
+
+      - name: Push and tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          COMMIT: ${{ steps.src.outputs.commit }}
+        working-directory: dst
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import json; print(json.load(open("orca-plugin.json"))["version"])')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Already mirrored."
+          else
+            git commit -m "Orca plugin ${version} (fission-integrations@${COMMIT:0:12})"
+            git push origin HEAD:main
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null; then
+            echo "v${version} is already tagged." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            git tag "v${version}"
+            git push origin "v${version}"
+            echo "Tagged v${version}: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          fi
